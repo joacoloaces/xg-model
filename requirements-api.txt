@@ -1,15 +1,14 @@
-# Dependencias SOLO para servir el modelo (sin statsbombpy, matplotlib, etc.).
-# Son las versiones con las que se probó la API (tests en verde con tu best_model.joblib).
-# scikit-learn debe coincidir con la versión con la que se guardó el modelo (1.9.1).
-# Si cambias de modelo (p.ej. a uno con lightgbm), añade lightgbm.
-numpy==2.4.4
-pandas==3.0.2
-scipy==1.17.1
+# Dependencias SOLO para servir el modelo (sin statsbombpy, optuna, matplotlib...).
+# Deben coincidir con requirements.txt: el .joblib se deserializa con estas versiones.
+numpy==2.3.3
+pandas==2.3.3
+scipy==1.16.2
 scikit-learn==1.9.1
 xgboost==3.4.1
+lightgbm==4.7.0
 catboost==1.2.10
-joblib==1.5.3
+joblib==1.5.2
 fastapi==0.143.0
 starlette==1.7.0
-pydantic==2.14.0
+pydantic==2.12.5
 uvicorn==0.54.0

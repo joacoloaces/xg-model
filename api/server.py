@@ -1,19 +1,28 @@
-"""FastAPI backend para inferencia de xG (versión para producción).
+"""FastAPI backend para inferencia de xG.
+
+Modos de predicción:
+  * Penal (shot_type="Penalty"): el modelo no se entrena con penales (son un tiro fijo desde 12 yd
+    sin defensores); se devuelve su tasa de conversión histórica (models/metadata.json:penalty_xg).
+  * Con `players` (posiciones de portero, defensores y compañeros): se construye un freeze frame
+    y las features se calculan con exactamente el mismo código que en entrenamiento
+    (src.features.build_features). Se usa el modelo completo.
+  * Sin `players`: se usa el modelo sin freeze frame, entrenado solo con geometría, tipo de tiro
+    y contexto. Es el xG "medio" para esa situación, sin inventar posiciones de defensores.
 
 Configuración por variables de entorno:
-  MODEL_PATH     ruta del .joblib            (def.: models/xg_model.joblib)
-  MODEL_VERSION  etiqueta de versión         (def.: "dev")
-  CORS_ORIGINS   orígenes permitidos, coma   (def.: http://localhost:5173,http://127.0.0.1:5173)
-  LOG_LEVEL      INFO | DEBUG ...            (def.: INFO)
-  DISABLE_DOCS   "1" desactiva /docs         (def.: docs activas)
+  MODEL_PATH         modelo completo                (def.: models/xg_model.joblib)
+  SIMPLE_MODEL_PATH  modelo sin freeze frame        (def.: models/xg_model_simple.joblib)
+  MODEL_VERSION      etiqueta de versión            (def.: la de models/metadata.json o "dev")
+  CORS_ORIGINS       orígenes permitidos, coma      (def.: http://localhost:5173,http://127.0.0.1:5173)
+  LOG_LEVEL          INFO | DEBUG ...               (def.: INFO)
+  DISABLE_DOCS       "1" desactiva /docs            (def.: docs activas)
 """
-import bisect
 import json
 import logging
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))  # para importar src.* (y para deserializar el modelo)
@@ -25,33 +34,47 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 
-from src.features import CAT_FEATURES, NUM_FEATURES, _freeze_frame_row, _geometry, _interactions
+from src.features import CAT_FEATURES, FREEZE_COLS, NUM_FEATURES, build_features
+from src.preprocessing import BOOL_COLS, CAT_COLS, CONTEXT_BOOL, CONTEXT_CAT, CONTEXT_NUM
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s")
 log = logging.getLogger("xg-api")
 
 # ---------------------------------------------------------------------------
-# Configuración y artefactos (se cargan una sola vez al arrancar; si algo falta, el
-# servicio no arranca en lugar de fallar en la primera petición)
+# Artefactos (se cargan una vez; si falta el modelo principal el servicio no arranca)
 # ---------------------------------------------------------------------------
 API_DIR = Path(__file__).resolve().parent
-MODEL_PATH = Path(os.getenv("MODEL_PATH", PROJECT_ROOT / "models" / "xg_model.joblib"))
-MODEL_VERSION = os.getenv("MODEL_VERSION", "dev")
+MODELS_DIR = PROJECT_ROOT / "models"
+MODEL_PATH = Path(os.getenv("MODEL_PATH", MODELS_DIR / "xg_model.joblib"))
+SIMPLE_MODEL_PATH = Path(os.getenv("SIMPLE_MODEL_PATH", MODELS_DIR / "xg_model_simple.joblib"))
+METADATA_PATH = MODEL_PATH.parent / "metadata.json"
 CORS_ORIGINS = [o.strip() for o in os.getenv(
     "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if o.strip()]
 
 OPTIONS = json.loads((API_DIR / "feature_options.json").read_text(encoding="utf-8"))
-PRIORS = json.loads((API_DIR / "feature_priors.json").read_text(encoding="utf-8"))
+METADATA = json.loads(METADATA_PATH.read_text(encoding="utf-8")) if METADATA_PATH.exists() else {}
+MODEL_VERSION = os.getenv("MODEL_VERSION") or METADATA.get("version", "dev")
+# Conversión de penales en StatsBomb Open Data (sin tandas): 852/1117 = 0,763
+PENALTY_XG = float(METADATA.get("penalty_xg", 0.763))
+PENALTY_SPOT = (108.0, 40.0)
+# "Penalty" no está en las categorías de entrenamiento: se resuelve antes del modelo
+OPTIONS["shot_type"] = [t for t in OPTIONS["shot_type"] if t != "Penalty"] + ["Penalty"]
 
 if not MODEL_PATH.exists():
-    raise RuntimeError(f"No existe el modelo en {MODEL_PATH}. Define MODEL_PATH o copia el .joblib.")
+    raise RuntimeError(f"No existe el modelo en {MODEL_PATH}. Define MODEL_PATH o ejecuta "
+                       "scripts/export_api_assets.py.")
 model = joblib.load(MODEL_PATH)
-log.info("Modelo cargado: %s (versión %s)", MODEL_PATH.name, MODEL_VERSION)
+simple_model = joblib.load(SIMPLE_MODEL_PATH) if SIMPLE_MODEL_PATH.exists() else None
+log.info("Modelo cargado: %s | sin freeze frame: %s | versión %s", MODEL_PATH.name,
+         SIMPLE_MODEL_PATH.name if simple_model is not None else "NO", MODEL_VERSION)
+if simple_model is None:
+    log.warning("Sin modelo simple: las peticiones sin `players` usarán el modelo completo "
+                "con el freeze frame vacío (menos fiable).")
 
 app = FastAPI(
     title="xG Model API",
-    version="1.1",
+    version="2.0",
     docs_url=None if os.getenv("DISABLE_DOCS") == "1" else "/docs",
     redoc_url=None,
 )
@@ -62,8 +85,7 @@ app.add_middleware(
     allow_headers=["Content-Type"],
 )
 
-CATEGORICAL_FIELDS = ["play_pattern", "shot_body_part", "shot_technique", "shot_type",
-                      "prev_type", "kp_height", "kp_type", "kp_technique"]
+CATEGORICAL_FIELDS = CAT_COLS + CONTEXT_CAT
 KP_NUM = ["kp_length", "kp_angle", "kp_start_x", "kp_start_y"]
 KP_BOOL = ["kp_cross", "kp_through_ball", "kp_cut_back", "kp_switch"]
 KP_CAT = ["kp_height", "kp_type", "kp_technique"]
@@ -72,16 +94,22 @@ KP_CAT = ["kp_height", "kp_type", "kp_technique"]
 # ---------------------------------------------------------------------------
 # Esquema de entrada
 # ---------------------------------------------------------------------------
-class Player(BaseModel):
-    """Jugador colocado en el campo (freeze frame manual)."""
+class PlayerInput(BaseModel):
+    """Un jugador del freeze frame (coordenadas StatsBomb)."""
     x: float = Field(..., ge=0, le=120)
     y: float = Field(..., ge=0, le=80)
-    teammate: bool = False   # True = compañero del tirador; False = rival
-    gk: bool = False         # True = portero (rival)
+    teammate: bool = False
+    goalkeeper: bool = False
+
+    @model_validator(mode="after")
+    def _gk_is_rival(self):
+        if self.goalkeeper and self.teammate:
+            raise ValueError("el portero del freeze frame debe ser rival (teammate=false)")
+        return self
 
 
 class ShotInput(BaseModel):
-    """Datos de un tiro simulado por el usuario (coordenadas StatsBomb: campo 120x80)."""
+    """Un tiro simulado (coordenadas StatsBomb: campo 120x80, portería en x=120)."""
     x: float = Field(..., ge=0, le=120, description="Posición X del tiro (0-120 yardas)")
     y: float = Field(..., ge=0, le=80, description="Posición Y del tiro (0-80 yardas)")
 
@@ -106,7 +134,7 @@ class ShotInput(BaseModel):
     poss_elapsed_s: float = Field(default=10.0, ge=0, le=3600)
     poss_n_passes: int = Field(default=3, ge=0, le=200)
     poss_progress_x: float = Field(default=30.0, ge=-120, le=120)
-    secs_since_team_last_shot: float = Field(default=120.0, ge=0, le=10000)
+    secs_since_team_last_shot: Optional[float] = Field(default=120.0, ge=0, le=10000)
     carry_length: float = Field(default=0.0, ge=0, le=120)
 
     has_key_pass: bool = True
@@ -124,154 +152,106 @@ class ShotInput(BaseModel):
     kp_type: str = "None"
     kp_technique: str = "None"
 
-    n_defenders_in_cone: int = Field(default=2, ge=0, le=11)
-    n_teammates_in_cone: int = Field(default=0, ge=0, le=10)
-    gk_in_cone: bool = True
-    gk_distance_to_goal: float = Field(default=2.0, ge=0, le=20)
-    gk_distance_to_shooter: Optional[float] = Field(default=None, ge=0, le=130)
-    gk_offset_line: float = Field(default=1.5, ge=0, le=10)
-    gk_lateral_displacement: float = Field(default=0.0, ge=-5, le=5)
-    gk_advance: float = Field(default=2.0, ge=0, le=15)
-    nearest_defender_dist: float = Field(default=3.0, ge=0, le=30)
-    n_defenders_pressure: int = Field(default=1, ge=0, le=5)
-    n_defenders_nearby: int = Field(default=2, ge=0, le=8)
-    n_defenders_ahead: int = Field(default=3, ge=0, le=11)
-    n_defenders_in_box: int = Field(default=3, ge=0, le=11)
-    n_teammates_in_box: int = Field(default=1, ge=0, le=10)
-
-    # Si se envían jugadores, TODAS las variables de freeze frame se calculan con ellos
-    # (mismo código que en entrenamiento) y se ignoran los controles aproximados.
-    players: Optional[list[Player]] = Field(default=None, max_length=22)
+    players: Optional[list[PlayerInput]] = Field(
+        default=None, max_length=21,
+        description="Freeze frame: jugadores visibles (sin el tirador). Si se omite o está vacío, "
+                    "se usa el modelo sin freeze frame.")
 
     @model_validator(mode="after")
-    def _check_categories(self):
-        """Rechaza categorías que el modelo no vio al entrenar (antes se ignoraban sin avisar)."""
+    def _check(self):
+        """Rechaza categorías que el modelo no vio al entrenar."""
         for field in CATEGORICAL_FIELDS:
             value = getattr(self, field)
             if value not in OPTIONS[field]:
                 raise ValueError(f"{field}='{value}' no es válido; opciones: {OPTIONS[field]}")
+        if self.players and sum(p.goalkeeper for p in self.players) > 1:
+            raise ValueError("solo puede haber un portero rival en el freeze frame")
         return self
 
 
 class ShotResult(BaseModel):
     xg: float
+    model_used: Literal["full", "simple", "full_sin_freeze_frame", "penalty"]
     model_version: str
-    features_used: dict
+    geometry: dict
+    freeze_frame: Optional[dict] = None
 
 
 # ---------------------------------------------------------------------------
-# Construcción de features (misma lógica que en entrenamiento)
+# Construcción de features: una fila con el mismo formato que la salida de clean_shots y
+# luego src.features.build_features (mismo código que en entrenamiento)
 # ---------------------------------------------------------------------------
-def _geometry_features(shot: ShotInput) -> dict:
-    """Reutiliza src.features para que geometría e interacciones sean idénticas a las de entrenamiento."""
-    frame = pd.DataFrame([{
-        "x": shot.x, "y": shot.y,
-        "shot_first_time": int(shot.shot_first_time), "shot_one_on_one": int(shot.shot_one_on_one),
-    }])
-    frame = _interactions(_geometry(frame))
-    return {k: (v.item() if hasattr(v, "item") else v) for k, v in frame.iloc[0].to_dict().items()
-            if k not in ("shot_first_time", "shot_one_on_one")}
+def _freeze_frame(players):
+    if not players:
+        return None
+    return [{"location": [p.x, p.y], "teammate": p.teammate,
+             "position_name": "Goalkeeper" if p.goalkeeper else None} for p in players]
 
 
-def _free_goal_fractions(n_in_cone: int, gk_in_cone: bool, distance: float) -> tuple[float, float]:
-    """Fracción de portería libre (sin / con portero y compañeros) a partir de los conteos del simulador.
-
-    El simulador no conoce las posiciones exactas de los jugadores, así que se usa la media real
-    observada en los datos de entrenamiento para ese nº de rivales en el cono, portero en el cono
-    y distancia al arco (tabla en feature_priors.json). Sustituye a la heurística de "3,5° por defensor",
-    que se alejaba mucho de la distribución real.
-    """
-    n = min(n_in_cone, PRIORS["n_max"])
-    b = bisect.bisect_right(PRIORS["dist_bins"], distance)
-    cell = PRIORS["cells"].get(f"{n}|{int(gk_in_cone)}|{b}") or PRIORS["coarse"][f"{n}|{int(gk_in_cone)}"]
-    return float(cell[0]), float(cell[1])
-
-
-def build_row(shot: ShotInput) -> dict:
-    geom = _geometry_features(shot)
-    pct_def, pct_total = _free_goal_fractions(shot.n_defenders_in_cone, shot.gk_in_cone, geom["distancia_arco"])
-
-    gk_dist_shooter = shot.gk_distance_to_shooter
-    if gk_dist_shooter is None:
-        gk_dist_shooter = float(np.hypot(120.0 - shot.gk_advance - shot.x, 40.0 - shot.y))
-
-    row = {
-        "minute": shot.minute,
-        "under_pressure": int(shot.under_pressure),
-        "shot_first_time": int(shot.shot_first_time),
-        "shot_one_on_one": int(shot.shot_one_on_one),
-        "shot_open_goal": int(shot.shot_open_goal),
-        "shot_redirect": int(shot.shot_redirect),
-        "shot_follows_dribble": int(shot.shot_follows_dribble),
-        "shot_aerial_won": int(shot.shot_aerial_won),
-        **geom,
-        "has_freeze_frame": 1,
-        "n_rivales_en_cono": shot.n_defenders_in_cone,
-        "n_companeros_en_cono": shot.n_teammates_in_cone,
-        "gk_en_cono": int(shot.gk_in_cone),
-        "gk_dist_arco": shot.gk_distance_to_goal,
-        "gk_dist_tirador": float(gk_dist_shooter),
-        "gk_offset_linea": shot.gk_offset_line,
-        "dist_rival_mas_cercano": shot.nearest_defender_dist,
-        "n_rivales_presion": shot.n_defenders_pressure,
-        "pct_libre_def": pct_def,
-        "pct_libre_total": pct_total,
-        "gk_desplaz_lateral": shot.gk_lateral_displacement,
-        "gk_salida": shot.gk_advance,
-        "n_rivales_cerca": shot.n_defenders_nearby,
-        "n_rivales_adelante": shot.n_defenders_ahead,
-        "n_rivales_area": shot.n_defenders_in_box,
-        "n_companeros_area": shot.n_teammates_in_box,
-        "period": shot.period,
-        "score_diff": shot.score_diff,
-        "secs_since_prev_event": shot.secs_since_prev_event,
-        "poss_elapsed_s": shot.poss_elapsed_s,
-        "poss_n_passes": shot.poss_n_passes,
-        "poss_progress_x": shot.poss_progress_x,
-        "secs_since_team_last_shot": min(shot.secs_since_team_last_shot, 600.0),  # tope de entrenamiento
-        "carry_length": shot.carry_length,
-        "has_key_pass": int(shot.has_key_pass),
-        "prev_same_team": int(shot.prev_same_team),
-        "play_pattern": shot.play_pattern,
-        "shot_body_part": shot.shot_body_part,
-        "shot_technique": shot.shot_technique,
-        "shot_type": shot.shot_type,
-        "prev_type": shot.prev_type,
-    }
+def raw_row(shot: ShotInput) -> dict:
+    row = {"x": shot.x, "y": shot.y, "minute": shot.minute,
+           "shot_freeze_frame": _freeze_frame(shot.players)}
+    for c in BOOL_COLS + ["has_key_pass", "prev_same_team"]:
+        row[c] = int(getattr(shot, c))
+    for c in CAT_COLS + ["prev_type"]:
+        row[c] = getattr(shot, c)
+    for c in CONTEXT_NUM:
+        if c not in KP_NUM:
+            row[c] = getattr(shot, c)
+    if shot.secs_since_team_last_shot is None:
+        row["secs_since_team_last_shot"] = np.nan   # build_features lo trata como "hace mucho"
     if shot.has_key_pass:
         row.update({c: getattr(shot, c) for c in KP_NUM + KP_CAT})
         row.update({c: int(getattr(shot, c)) for c in KP_BOOL})
     else:
-        # Igual que en entrenamiento: sin pase clave, los datos del pase no existen (vacíos / "None")
+        # Igual que en entrenamiento: sin pase clave, los datos del pase no existen
         row.update({c: np.nan for c in KP_NUM})
         row.update({c: "None" for c in KP_CAT})
         row.update({c: 0 for c in KP_BOOL})
-    if shot.players:
-        ff = [{"location": [p.x, p.y], "teammate": p.teammate,
-               "position": {"name": "Goalkeeper" if (p.gk and not p.teammate) else "Other"}}
-              for p in shot.players]
-        row.update(_freeze_frame_row(json.dumps(ff), shot.x, shot.y))
+    missing = set(CONTEXT_NUM + CONTEXT_BOOL + CONTEXT_CAT) - set(row)
+    assert not missing, f"faltan columnas de contexto: {missing}"
     return row
 
 
-def predict_xg_value(shot: ShotInput) -> tuple[float, dict]:
-    row = build_row(shot)
-    frame = pd.DataFrame([row])[NUM_FEATURES + CAT_FEATURES]  # orden exacto de columnas
-    proba = float(model.predict_proba(frame)[0, 1])
-    return proba, row
+def build_frame(shot: ShotInput) -> pd.DataFrame:
+    df = pd.DataFrame([raw_row(shot)])
+    df["shot_freeze_frame"] = df["shot_freeze_frame"].astype(object)
+    return build_features(df, verbose=False)[NUM_FEATURES + CAT_FEATURES]
 
 
-FREEZE_SUMMARY = ("pct_libre_def", "pct_libre_total", "n_rivales_en_cono", "dist_rival_mas_cercano", "gk_dist_arco")
+def _native(v):
+    if isinstance(v, (np.floating, float)):
+        return None if np.isnan(v) else round(float(v), 4)
+    return v.item() if hasattr(v, "item") else v
 
 
-def _num(v):
-    """NaN no es JSON válido: se devuelve None."""
-    return None if v is None or (isinstance(v, float) and v != v) else v
+def predict_xg_value(shot: ShotInput) -> ShotResult:
+    if shot.shot_type == "Penalty":
+        x, y = PENALTY_SPOT
+        return ShotResult(xg=round(PENALTY_XG, 4), model_used="penalty", model_version=MODEL_VERSION,
+                          geometry={"x": x, "y": y, "distancia_arco": 12.0, "angulo": 36.8699})
+    frame = build_frame(shot)
+    if shot.players:
+        used, m = "full", model
+    elif simple_model is not None:
+        used, m = "simple", simple_model
+    else:
+        used, m = "full_sin_freeze_frame", model
+    xg = float(m.predict_proba(frame)[0, 1])
+    row = frame.iloc[0]
+    return ShotResult(
+        xg=round(xg, 4),
+        model_used=used,
+        model_version=MODEL_VERSION,
+        geometry={k: _native(row[k]) for k in ("x", "y", "distancia_arco", "angulo")},
+        freeze_frame={k: _native(row[k]) for k in FREEZE_COLS} if shot.players else None,
+    )
 
 
-# Autocomprobación al arrancar: si las features no coinciden con el modelo, falla ahora, no en producción
-_p, _ = predict_xg_value(ShotInput(x=108, y=40))
-log.info("Autocomprobación OK (xG de prueba = %.4f)", _p)
+# Autocomprobación al arrancar: si las features no coinciden con el modelo, falla ahora
+_check = [predict_xg_value(ShotInput(x=108, y=40)),
+          predict_xg_value(ShotInput(x=108, y=40, players=[PlayerInput(x=118, y=40, goalkeeper=True)]))]
+log.info("Autocomprobación OK (xG de prueba = %.4f / %.4f)", _check[0].xg, _check[1].xg)
 
 
 # ---------------------------------------------------------------------------
@@ -280,23 +260,16 @@ log.info("Autocomprobación OK (xG de prueba = %.4f)", _p)
 @app.post("/predict", response_model=ShotResult)
 def predict_xg(shot: ShotInput):
     try:
-        xg, row = predict_xg_value(shot)
+        return predict_xg_value(shot)
     except Exception:
         log.exception("Error al predecir")
         raise HTTPException(status_code=500, detail="Error interno al calcular el xG")
-    return ShotResult(
-        xg=round(xg, 4),
-        model_version=MODEL_VERSION,
-        features_used={"geometry": {k: row[k] for k in ("x", "y", "distancia_arco", "angulo")},
-                       "freeze": {k: _num(row[k]) for k in FREEZE_SUMMARY},
-                       "manual_players": bool(shot.players),
-                       "total_features": len(NUM_FEATURES) + len(CAT_FEATURES)},
-    )
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model": MODEL_PATH.name, "version": MODEL_VERSION}
+    return {"status": "ok", "model": MODEL_PATH.name, "simple_model": simple_model is not None,
+            "version": MODEL_VERSION}
 
 
 @app.get("/model-info")
@@ -304,9 +277,13 @@ def model_info():
     return {
         "version": MODEL_VERSION,
         "model_file": MODEL_PATH.name,
+        "model": METADATA.get("best_model", type(model).__name__),
         "members": getattr(model, "names", [type(model).__name__]),
+        "weights": getattr(model, "weights", None),
+        "simple_model": METADATA.get("simple_model") if simple_model is not None else None,
         "n_features": len(NUM_FEATURES) + len(CAT_FEATURES),
-        "note": "Simulador: freeze frame y contexto se aproximan a partir de los parámetros introducidos.",
+        "trained_at": METADATA.get("creado"),
+        "note": "Con `players` se usa el modelo completo; sin ellos, el modelo sin freeze frame.",
     }
 
 

@@ -54,7 +54,7 @@ def clean_shots(df, cfg):
     for col in BOOL_COLS + CONTEXT_BOOL:
         if col not in df.columns:
             df[col] = 0
-        df[col] = df[col].fillna(False).astype(bool).astype(int)
+        df[col] = df[col].eq(True).astype(int)
 
     for col in CAT_COLS:
         df[col] = df[col].fillna("Unknown").astype(str)

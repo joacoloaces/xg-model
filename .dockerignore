@@ -9,3 +9,6 @@ frontend
 tests
 catboost_info
 *.md
+scripts
+.pytest_cache
+api/__pycache__

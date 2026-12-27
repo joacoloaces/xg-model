@@ -14,14 +14,15 @@ RUN pip install -r requirements-api.txt
 
 # Solo lo necesario para servir el modelo
 COPY src/__init__.py src/features.py src/preprocessing.py src/ensemble.py src/
-COPY api/ api/
-COPY models/xg_model.joblib models/xg_model.joblib
+COPY api/server.py api/feature_options.json api/
+# xg_model.joblib (obligatorio), xg_model_simple.joblib y metadata.json (opcionales)
+COPY models/ models/
 
 RUN useradd --create-home app && chown -R app:app /app
 USER app
 
-ENV MODEL_VERSION=1.0.0 \
-    PORT=8000
+# MODEL_VERSION se toma de models/metadata.json; se puede forzar con -e MODEL_VERSION=...
+ENV PORT=8000
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

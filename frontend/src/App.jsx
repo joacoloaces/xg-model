@@ -1,176 +1,205 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { checkHealth, getFeatureOptions, predictXg } from './api';
+import { useState, useEffect, useCallback } from 'react';
 import Pitch from './components/Pitch';
-import Controls from './components/Controls';
-import { Cumulative, GoalDist, ShotBars } from './components/Charts';
-import { BASE, SITUATION, geo, pAtLeastOne, pct, toCsv, xgColor, zone } from './utils';
-
-let nextId = 1;
-let pid = 1;
-const MODES = [['shot', 'Tiro'], ['def', 'Defensa'], ['gk', 'Portero'], ['team', 'Compañero']];
-const TABS = [['charts', 'Gráficos'], ['situation', 'Situaciones'], ['log', 'Registro']];
-
-const Kpi = ({ label, value, title }) => (
-  <div className="kpi" title={title}><span>{label}</span><b>{value}</b></div>
-);
-const Box = ({ title, children }) => (
-  <div className="chartbox"><h3>{title}</h3>{children}</div>
-);
+import ShotPanel from './components/ShotPanel';
+import ShotLog from './components/ShotLog';
+import { predictXg, getFeatureOptions, checkHealth } from './api';
+import { defaultShotParams, uid, formatXg } from './utils';
 
 export default function App() {
+  // Estado principal
   const [shots, setShots] = useState([]);
-  const [params, setParams] = useState(BASE);
-  const [options, setOptions] = useState(null);
-  const [online, setOnline] = useState(null);
-  const [error, setError] = useState('');
+  const [params, setParams] = useState(defaultShotParams());
   const [loading, setLoading] = useState(false);
-  const [full, setFull] = useState(false);
-  const [tab, setTab] = useState('charts');
-  const [players, setPlayers] = useState([]);
-  const [mode, setMode] = useState('shot');
+  const [lastShot, setLastShot] = useState(null);
+  const [players, setPlayers] = useState([]);   // freeze frame: { id, x, y, teammate, goalkeeper }
+  const [mode, setMode] = useState('shot');     // 'shot' | 'gk' | 'defender' | 'teammate'
+  const [featureOptions, setFeatureOptions] = useState(null);
+  const [apiOnline, setApiOnline] = useState(false);
+  const [error, setError] = useState(null);
+  const [activeTab, setActiveTab] = useState('params'); // 'params' | 'log'
 
+  // Totales
+  const totalXg = shots.reduce((sum, s) => sum + s.xg, 0);
+  const totalShots = shots.length;
+
+  // Health check y opciones al montar
   useEffect(() => {
-    let alive = true;
-    const ping = async () => { const ok = await checkHealth(); if (alive) setOnline(ok); };
-    ping();
-    const t = setInterval(ping, 15000);
-    return () => { alive = false; clearInterval(t); };
+    checkHealth().then(setApiOnline);
+    getFeatureOptions().then(setFeatureOptions).catch(() => {});
+    // Re-check periodically
+    const interval = setInterval(() => checkHealth().then(setApiOnline), 15000);
+    return () => clearInterval(interval);
   }, []);
 
-  useEffect(() => {
-    if (online && !options) getFeatureOptions().then(setOptions).catch(() => { });
-  }, [online, options]);
-
-  const addShot = useCallback(async (x, y) => {
+  // Click en el campo → predecir
+  const handlePitchClick = useCallback(async (x, y) => {
+    if (!apiOnline) {
+      setError('El servidor API no está disponible. Iniciá el backend con: uvicorn api.server:app');
+      setTimeout(() => setError(null), 5000);
+      return;
+    }
     setLoading(true);
-    setError('');
+    setError(null);
     try {
-      const payload = { ...params, x: +x.toFixed(1), y: +y.toFixed(1) };
-      if (players.length) {
-        payload.players = players.map((q) => ({ x: +q.x.toFixed(1), y: +q.y.toFixed(1), teammate: q.teammate, gk: q.gk }));
-      }
-      const r = await predictXg(payload);
-      const free = r.features_used?.freeze?.pct_libre_total ?? null;
-      setShots((s) => [...s, { id: nextId++, x, y, xg: r.xg, free, ...geo(x, y), zone: zone(x, y), p: params }]);
-    } catch (e) {
-      setError(e.message || 'No se pudo conectar con la API');
+      const shotData = {
+        ...params, x, y,
+        players: players.map(({ x, y, teammate, goalkeeper }) => ({ x, y, teammate, goalkeeper })),
+      };
+      const result = await predictXg(shotData);
+      const isPenalty = result.model_used === 'penalty';
+      const newShot = {
+        id: uid(),
+        // un penal siempre se tira desde el punto de penal
+        x: isPenalty ? result.geometry.x : x,
+        y: isPenalty ? result.geometry.y : y,
+        xg: result.xg,
+        modelUsed: result.model_used,
+        nPlayers: players.length,
+        params: { ...shotData },
+        timestamp: new Date().toLocaleTimeString(),
+      };
+      setShots(prev => [...prev, newShot]);
+      setLastShot(newShot);
+    } catch (err) {
+      setError(err.message);
+      setTimeout(() => setError(null), 5000);
     } finally {
       setLoading(false);
     }
-  }, [params, players]);
+  }, [params, players, apiOnline]);
 
-  const addPlayer = (x, y) => setPlayers((ps) => {
-    const q = { id: pid++, x, y, teammate: mode === 'team', gk: mode === 'gk' };
-    return mode === 'gk' ? [...ps.filter((o) => !o.gk), q] : [...ps, q];
-  });
-
-  const xs = useMemo(() => shots.map((s) => s.xg), [shots]);
-  const total = xs.reduce((a, b) => a + b, 0);
-  const best = shots.reduce((m, s) => (s.xg > (m?.xg ?? -1) ? s : m), null);
-  const bySituation = useMemo(() => {
-    const g = {};
-    shots.forEach((s) => {
-      const k = SITUATION[s.p.play_pattern] ?? s.p.play_pattern;
-      g[k] = g[k] || { n: 0, xg: 0 };
-      g[k].n += 1;
-      g[k].xg += s.xg;
+  // Jugadores del freeze frame
+  const addPlayer = useCallback((kind, x, y) => {
+    setPlayers(prev => {
+      if (kind === 'gk') {
+        // un solo portero rival: si ya existe, se mueve
+        const rest = prev.filter(p => !p.goalkeeper);
+        return [...rest, { id: uid(), x, y, teammate: false, goalkeeper: true }];
+      }
+      if (prev.length >= 21) return prev;
+      return [...prev, { id: uid(), x, y, teammate: kind === 'teammate', goalkeeper: false }];
     });
-    return Object.entries(g).sort((a, b) => b[1].xg - a[1].xg);
-  }, [shots]);
+  }, []);
 
-  const exportCsv = () => {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([toCsv(shots)], { type: 'text/csv' }));
-    a.download = 'simulacion_xg.csv';
-    a.click();
-    URL.revokeObjectURL(a.href);
-  };
+  const movePlayer = useCallback((id, x, y) => {
+    setPlayers(prev => prev.map(p => (p.id === id ? { ...p, x, y } : p)));
+  }, []);
+
+  const removePlayer = useCallback((id) => {
+    setPlayers(prev => prev.filter(p => p.id !== id));
+  }, []);
+
+  const deleteShot = useCallback((id) => {
+    setShots(prev => prev.filter(s => s.id !== id));
+    setLastShot(prev => (prev?.id === id ? null : prev));
+  }, []);
+
+  const clearAll = useCallback(() => {
+    setShots([]);
+    setLastShot(null);
+  }, []);
 
   return (
     <div className="app">
-      <header>
-        <div className="brand"><h1>xG Lab</h1><p>Simulador de ocasiones de gol</p></div>
-        <div className="kpis">
-          <Kpi label="Tiros" value={shots.length} />
-          <Kpi label="xG total" value={total.toFixed(2)} />
-          <Kpi label="xG medio" value={shots.length ? (total / shots.length).toFixed(3) : '–'} />
-          <Kpi label="P(≥ 1 gol)" value={shots.length ? pct(pAtLeastOne(xs), 0) : '–'} title="Probabilidad de marcar al menos un gol" />
-          <Kpi label="Mejor ocasión" value={best ? best.xg.toFixed(3) : '–'} title={best ? `${best.dist.toFixed(1)} yd · ${best.zone}` : ''} />
+      {/* Header */}
+      <header className="app-header">
+        <div className="app-logo">
+          <div className="app-logo-icon">⚽</div>
+          <div>
+            <h1>xG Simulator</h1>
+            <span>Expected Goals — Modelo con StatsBomb Open Data</span>
+          </div>
         </div>
-        <div className="actions">
-          <span className={`status ${online ? 'ok' : online === false ? 'off' : ''}`}>
-            {online ? 'API online' : online === false ? 'Sin conexión' : 'Conectando…'}
-          </span>
-          <button onClick={() => setFull((f) => !f)}>{full ? 'Medio campo' : 'Campo completo'}</button>
-          <button disabled={!shots.length} onClick={() => setShots((s) => s.slice(0, -1))}>Deshacer</button>
-          <button disabled={!shots.length} onClick={() => setShots([])}>Limpiar</button>
-          <button className="primary" disabled={!shots.length} onClick={exportCsv}>CSV</button>
+        <div className="app-header-stats">
+          <div className="header-stat">
+            <span className="header-stat-label">Tiros</span>
+            <span className="header-stat-value">{totalShots}</span>
+          </div>
+          <div className="header-stat">
+            <span className="header-stat-label">xG Total</span>
+            <span className="header-stat-value xg">{formatXg(totalXg)}</span>
+          </div>
+          <div className="header-stat">
+            <span className="header-stat-label">
+              API <span className={`status-dot ${apiOnline ? 'online' : 'offline'}`} />
+            </span>
+            <span className="header-stat-value" style={{ fontSize: '0.8rem', color: apiOnline ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
+              {apiOnline ? 'Online' : 'Offline'}
+            </span>
+          </div>
         </div>
       </header>
 
-      {error && <div className="error" onClick={() => setError('')}>{error}</div>}
+      {/* Error banner */}
+      {error && (
+        <div className="error-banner">
+          <span>⚠️</span>
+          {error}
+        </div>
+      )}
 
-      <div className="main">
-        <section className="card side">
-          <h2>Parámetros</h2>
-          <Controls params={params} setParams={setParams} options={options}
-            manual={players.length > 0} nPlayers={players.length} hasGk={players.some((q) => q.gk)} />
-        </section>
-
-        <section className="card center">
-          <h2>Campo</h2>
-          <div className="tools">
-            {MODES.map(([k, label]) => (
-              <button key={k} className={mode === k ? 'on' : ''} onClick={() => setMode(k)}>{label}</button>
-            ))}
-            <button disabled={!players.length} onClick={() => setPlayers([])}>Quitar jugadores</button>
-          </div>
-          <Pitch shots={shots} onShot={addShot} full={full} loading={loading}
-            players={players} setPlayers={setPlayers} mode={mode} onAddPlayer={addPlayer} />
-        </section>
-
-        <section className="card right">
-          <div className="tabs">
-            {TABS.map(([k, label]) => (
-              <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{label}</button>
-            ))}
-          </div>
-          {!shots.length ? (
-            <p className="empty">Simula tiros en el campo para ver el xG acumulado, la probabilidad de marcar y los gráficos por situación.</p>
-          ) : tab === 'charts' ? (
-            <div className="tabbody stack">
-              <Box title="xG acumulado"><Cumulative xs={xs} /></Box>
-              <Box title="xG por tiro (últimos 12)"><ShotBars xs={xs} /></Box>
-              <Box title="Distribución de goles esperados"><GoalDist xs={xs} /></Box>
-            </div>
-          ) : tab === 'situation' ? (
-            <div className="tabbody scroll">
-              <table>
-                <thead><tr><th>Situación</th><th>Tiros</th><th>xG</th><th>xG/tiro</th></tr></thead>
-                <tbody>{bySituation.map(([k, v]) => (
-                  <tr key={k}><td>{k}</td><td>{v.n}</td><td>{v.xg.toFixed(2)}</td><td>{(v.xg / v.n).toFixed(3)}</td></tr>
-                ))}</tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="tabbody scroll">
-              <table>
-                <thead><tr><th>#</th><th>Zona</th><th>Dist.</th><th>Áng.</th><th>xG</th></tr></thead>
-                <tbody>{shots.map((s, i) => (
-                  <tr key={s.id}>
-                    <td>{i + 1}</td><td>{s.zone}</td><td>{s.dist.toFixed(1)} yd</td><td>{s.angle.toFixed(0)}°</td>
-                    <td><span className="dot" style={{ background: xgColor(s.xg) }} />{s.xg.toFixed(3)}</td>
-                  </tr>
-                ))}</tbody>
-              </table>
+      {/* Main content */}
+      <main className="app-content">
+        {/* Pitch area */}
+        <div className="pitch-area">
+          <Pitch
+            shots={shots}
+            onPitchClick={handlePitchClick}
+            lastShot={lastShot}
+            loading={loading}
+            players={players}
+            mode={mode}
+            onModeChange={setMode}
+            onAddPlayer={addPlayer}
+            onMovePlayer={movePlayer}
+            onRemovePlayer={removePlayer}
+            onClearPlayers={() => setPlayers([])}
+          />
+          {loading && (
+            <div className="pitch-hint" style={{ opacity: 1 }}>
+              <div className="spinner" />
+              Calculando xG...
             </div>
           )}
-        </section>
-      </div>
+        </div>
 
-      <footer>
-        Modelo entrenado con datos abiertos de StatsBomb · Simulador: el contexto y los defensas se aproximan, el xG es una estimación.
-      </footer>
+        {/* Sidebar */}
+        <aside className="sidebar">
+          {/* Tabs */}
+          <div className="panel-tabs">
+            <button
+              className={`panel-tab ${activeTab === 'params' ? 'active' : ''}`}
+              onClick={() => setActiveTab('params')}
+            >
+              ⚙️ Parámetros
+            </button>
+            <button
+              className={`panel-tab ${activeTab === 'log' ? 'active' : ''}`}
+              onClick={() => setActiveTab('log')}
+            >
+              📊 Registro
+              {totalShots > 0 && <span className="panel-badge">{totalShots}</span>}
+            </button>
+          </div>
+
+          {/* Tab content */}
+          {activeTab === 'params' ? (
+            <div style={{ flex: 1, overflowY: 'auto' }}>
+              <ShotPanel
+                params={params}
+                setParams={setParams}
+                featureOptions={featureOptions}
+              />
+            </div>
+          ) : (
+            <ShotLog
+              shots={shots}
+              onDeleteShot={deleteShot}
+              onClearAll={clearAll}
+            />
+          )}
+        </aside>
+      </main>
     </div>
   );
 }

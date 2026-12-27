@@ -1,0 +1,27 @@
+{
+  "version": "provisional-xgboost",
+  "best_model": "xgboost (provisional, sin Optuna)",
+  "simple_model": "xgboost",
+  "creado": "2026-12-26T15:28:15+00:00",
+  "params": {
+    "colsample_bytree": 0.52,
+    "learning_rate": 0.0265,
+    "max_depth": 6,
+    "min_child_weight": 13,
+    "n_estimators": 537,
+    "reg_lambda": 0.416,
+    "subsample": 0.83
+  },
+  "test": {
+    "full": {
+      "test_log_loss": 0.2599,
+      "xg_total": 2051.9
+    },
+    "simple": {
+      "test_log_loss": 0.2698,
+      "xg_total": 2046.3
+    }
+  },
+  "penalty_xg": 0.7628,
+  "penalty_n": 1117
+}

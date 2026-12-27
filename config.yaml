@@ -1,3 +1,5 @@
+# Rutas relativas a este archivo. Si defines la variable de entorno XG_DATA_ROOT, raw/interim/processed
+# se resuelven contra ella (útil para sacar los datos de una carpeta sincronizada como OneDrive).
 paths:
   raw_dir: data/raw
   interim_dir: data/interim
@@ -19,7 +21,7 @@ preprocessing:
   exclude_penalties: true
 
 split:
-  strategy: group
+  strategy: group       # split principal; robustness añade temporal y competition
   test_size: 0.2
   temporal_cutoff: "2021-01-01"
   test_competitions: [FIFA World Cup, UEFA Euro, Copa America, African Cup of Nations]
@@ -27,20 +29,26 @@ split:
 
 training:
   models: [logreg, xgboost, lightgbm, catboost]
-  ensemble_size: 3
+  stacking: true        # regresión logística sobre los logits OOF de todos los modelos
+  monotone: true        # restricciones monótonas en xgboost/lightgbm (ver src/features.py:MONOTONE)
+  simple_model: lightgbm  # modelo sin freeze frame para el simulador (null = no entrenarlo)
+  n_trials: 25          # trials de Optuna por modelo
+  n_trials_per_model:   # excepciones (logreg: 2 hiperparámetros y cada trial es lento)
+    logreg: 10
+  fold_jobs: 2          # folds en paralelo para modelos de un hilo (cada uno copia los datos en RAM)
+  n_trials_simple: 15
   cv_folds: 5
   cv_group: match
-  n_iter: 20
-  n_jobs: -1
+  n_jobs: -1            # hilos por modelo (los folds/trials van en serie)
   random_state: 42
 
-report:
-  thresholds:
-    start: 0.1
-    stop: 0.9
-    step: 0.1
+evaluation:
+  n_bootstrap: 1000     # remuestreos de partidos para el IC de la diferencia vs StatsBomb
+
+robustness:
+  strategies: [temporal, competition]
 
 loco:
   model: best_model
   min_shots: 100
-  n_jobs: -1
+  n_jobs: 1             # cada modelo ya usa todos los hilos

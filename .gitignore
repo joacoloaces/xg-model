@@ -1,6 +1,18 @@
+# datos y artefactos regenerables
 data/
 outputs/
+catboost_info/
+
+# python
 __pycache__/
 *.pyc
 .venv/
-catboost_info/
+.pytest_cache/
+
+# frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.local
+
+# models/ SÍ se versiona: es el modelo que sirve la API (unos MB)

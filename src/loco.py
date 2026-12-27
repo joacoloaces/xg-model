@@ -1,15 +1,17 @@
 """Leave-one-competition-out: para cada competición se reentrena el modelo elegido
 (mismos hiperparámetros) con el resto y se predice la competición excluida.
-Mide cuánto generaliza el modelo a competiciones que nunca vio, frente a StatsBomb."""
+Mide cuánto generaliza el modelo a competiciones que nunca vio, frente a StatsBomb.
+
+Si el modelo es un stacking, se reentrenan los modelos base y se conservan los pesos del
+meta-modelo (reaprenderlos en cada fold multiplicaría el coste por cv_folds)."""
 import logging
 
 import joblib
 import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
-from sklearn.base import clone
 
-from src.ensemble import members_of
+from src.ensemble import refit_model
 from src.evaluate import compute_metrics
 from src.features import CAT_FEATURES, NUM_FEATURES
 
@@ -17,22 +19,11 @@ log = logging.getLogger(__name__)
 FEATURES = NUM_FEATURES + CAT_FEATURES
 
 
-def _resolve_model(which, leaderboard):
-    if which == "best_model":
-        return leaderboard.loc[leaderboard["oof_log_loss"].idxmin(), "modelo"]
-    if which == "best_f1_model":
-        return leaderboard.loc[leaderboard["oof_best_f1"].idxmax(), "modelo"]
-    return which
-
-
-def _fold(comp, df, templates):
+def _fold(comp, df, template):
     tr = df[df["competition_name"] != comp]
     te = df[df["competition_name"] == comp]
-    probs = []
-    for model in templates.values():
-        m = clone(model).fit(tr[FEATURES], tr["goal"].values)
-        probs.append(m.predict_proba(te[FEATURES])[:, 1])
-    return comp, te.index.values, np.mean(probs, axis=0)
+    m = refit_model(template, tr[FEATURES], tr["goal"].values, refit_meta=False)
+    return comp, te.index.values, m.predict_proba(te[FEATURES])[:, 1]
 
 
 def _metrics(y, p, prefix):
@@ -54,12 +45,12 @@ def _row(name, y, p, sb):
     return row
 
 
-def run_loco(df, cfg, leaderboard):
+def run_loco(df, cfg):
     lcfg = cfg.get("loco", {})
     reports, models_dir = cfg["paths"]["reports_dir"], cfg["paths"]["models_dir"]
 
-    name = _resolve_model(lcfg.get("model", "best_model"), leaderboard)
-    templates = {m: joblib.load(models_dir / f"{m}.joblib") for m in members_of(name)}
+    name = lcfg.get("model", "best_model")
+    template = joblib.load(models_dir / f"{name}.joblib")
 
     df = df[df["shot_statsbomb_xg"].notna()].reset_index(drop=True)
     counts = df["competition_name"].value_counts()
@@ -69,8 +60,8 @@ def run_loco(df, cfg, leaderboard):
         log.info("Competiciones omitidas por pocos tiros: %s", dict(skipped))
     log.info("LOCO con %s sobre %d competiciones", name, len(comps))
 
-    results = Parallel(n_jobs=lcfg.get("n_jobs", -1), verbose=5)(
-        delayed(_fold)(c, df, templates) for c in comps)
+    results = Parallel(n_jobs=lcfg.get("n_jobs", 1), verbose=5)(
+        delayed(_fold)(c, df, template) for c in comps)
 
     preds = pd.Series(np.nan, index=df.index)
     for _, idx, p in results:

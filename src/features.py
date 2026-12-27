@@ -1,13 +1,14 @@
-"""Feature engineering: geometría del tiro, interacciones y freeze frame.
+"""Feature engineering: geometría del tiro, interacciones, freeze frame y variables derivadas.
 
 Coordenadas StatsBomb en yardas: campo 120x80, portería en x=120 con postes en y=36 e y=44.
 
-Cambios respecto a la versión anterior (todo se calcula con las columnas que ya tienes):
-  * FIX: `dist_rival_mas_cercano` incluía al portero (a corta distancia el "rival más cercano"
-    era casi siempre el portero). Ahora solo cuenta rivales de campo.
-  * NUEVO: fracción de portería visible desde el punto de tiro (descontando rivales, portero
-    y compañeros que tapan la línea de tiro).
-  * NUEVO: desplazamiento lateral y salida del portero, rivales por delante, ocupación del área.
+`build_features` es el único camino para construir features: lo usa el entrenamiento y también
+la API (con un DataFrame de una fila), así que ambos calculan exactamente lo mismo.
+
+Hay dos conjuntos de features:
+  * NUM_FEATURES / CAT_FEATURES: modelo completo (requiere freeze frame: posiciones de jugadores).
+  * SIMPLE_NUM_FEATURES / SIMPLE_CAT_FEATURES: modelo sin freeze frame, para cuando no se conocen
+    las posiciones de defensores y portero (p. ej. el simulador sin jugadores colocados).
 """
 import json
 import logging
@@ -25,6 +26,7 @@ PRESSURE_RADIUS = 3.0
 NEAR_RADIUS = 6.0
 BODY_RADIUS = 0.6      # "anchura" aproximada de un jugador de campo (yardas) para el bloqueo
 GK_RADIUS = 0.9        # portero con brazos/piernas abiertos
+WIDE_CONE_MARGIN = 2.0  # el "cono amplio" abre cada poste 2 yardas hacia fuera
 
 GEOMETRY_COLS = [
     "x", "y", "distancia_arco", "angulo", "dist_x", "offset_y",
@@ -41,10 +43,39 @@ FREEZE_COLS = [
     # --- nuevos
     "pct_libre_def", "pct_libre_total", "gk_desplaz_lateral", "gk_salida",
     "n_rivales_cerca", "n_rivales_adelante", "n_rivales_area", "n_companeros_area",
+    "n_rivales_cono_amplio",
 ]
+# Derivadas que dependen del freeze frame (van solo en el modelo completo)
+DERIVED_FF_COLS = ["gk_offset_rel"]
+# Derivadas que no dependen del freeze frame
+DERIVED_COLS = ["velocidad_posesion", "cabezazo_tras_centro", "cabezazo_pase_alto"]
+
 NUM_FEATURES = (["minute"] + BOOL_COLS + GEOMETRY_COLS + INTERACTION_COLS + FREEZE_COLS
-                + CONTEXT_NUM + CONTEXT_BOOL)
+                + DERIVED_FF_COLS + DERIVED_COLS + CONTEXT_NUM + CONTEXT_BOOL)
 CAT_FEATURES = CAT_COLS + CONTEXT_CAT
+
+FF_DEPENDENT = set(FREEZE_COLS) | set(DERIVED_FF_COLS)
+SIMPLE_NUM_FEATURES = [c for c in NUM_FEATURES if c not in FF_DEPENDENT]
+SIMPLE_CAT_FEATURES = list(CAT_FEATURES)
+
+FEATURE_SETS = {
+    "full": (NUM_FEATURES, CAT_FEATURES),
+    "simple": (SIMPLE_NUM_FEATURES, SIMPLE_CAT_FEATURES),
+}
+
+# Restricciones monótonas (+1 = el xG no puede bajar al subir la variable, -1 = no puede subir),
+# con todo lo demás fijo. Se aplican en los modelos de árboles que las soportan (XGBoost, LightGBM)
+# y evitan saltos poco lógicos en el simulador. Solo variables con una relación causal clara.
+MONOTONE = {
+    "distancia_arco": -1,
+    "angulo": 1,
+    "dentro_area_chica": 1,
+    "pct_libre_def": 1,
+    "pct_libre_total": 1,
+    "n_rivales_en_cono": -1,
+    "n_rivales_cono_amplio": -1,
+    "shot_open_goal": 1,
+}
 
 
 def _geometry(df):
@@ -122,26 +153,40 @@ def _fraccion_libre(shooter, blockers, radii):
     return float(max(0.0, 1.0 - covered / total))
 
 
+def _parse_players(ff):
+    """Freeze frame como lista de jugadores. Acepta el JSON de StatsBomb o una lista ya parseada."""
+    if isinstance(ff, str):
+        if not ff:
+            return None
+        try:
+            ff = json.loads(ff)
+        except json.JSONDecodeError:
+            return None
+    if isinstance(ff, np.ndarray):
+        ff = list(ff)
+    return ff if isinstance(ff, list) and ff else None
+
+
 def _freeze_frame_row(ff, x, y):
+    """Features del freeze frame. Cada jugador: {"location": [x, y], "teammate": bool,
+    "position": {"name": ...}} (formato StatsBomb) o {"position_name": ...}."""
     empty = dict.fromkeys(FREEZE_COLS, np.nan)
     empty["has_freeze_frame"] = 0
-    if not isinstance(ff, str) or not ff:
-        return empty
-    try:
-        players = json.loads(ff)
-    except json.JSONDecodeError:
-        return empty
+    players = _parse_players(ff)
     if not players:
         return empty
 
     shooter = np.array([x, y])
     tri = (shooter, np.array([GOAL_X, POST_LOW]), np.array([GOAL_X, POST_HIGH]))
+    wide_tri = (shooter, np.array([GOAL_X, POST_LOW - WIDE_CONE_MARGIN]),
+                np.array([GOAL_X, POST_HIGH + WIDE_CONE_MARGIN]))
     locs = np.array([p["location"][:2] for p in players], dtype=float)
     mates = np.array([bool(p.get("teammate")) for p in players])
     is_gk = np.array([(not m) and _position_name(p) == "Goalkeeper" for p, m in zip(players, mates)])
     rivals = ~mates & ~is_gk
 
     in_cone = _in_triangle(locs, *tri)
+    in_wide_cone = _in_triangle(locs, *wide_tri)
     dist_shooter = np.hypot(*(locs - shooter).T)
     in_box = (locs[:, 0] >= 102) & (locs[:, 1] >= 18) & (locs[:, 1] <= 62)
 
@@ -162,6 +207,7 @@ def _freeze_frame_row(ff, x, y):
         "n_rivales_adelante": int((rivals & (locs[:, 0] > x)).sum()),
         "n_rivales_area": int((rivals & in_box).sum()),
         "n_companeros_area": int((mates & in_box).sum()),
+        "n_rivales_cono_amplio": int((in_wide_cone & rivals).sum()),
     }
 
     # fracción de portería libre: (a) solo rivales de campo, (b) rivales + portero + compañeros
@@ -198,16 +244,30 @@ def _context(df):
 
 def _freeze_frame(df):
     feats = [_freeze_frame_row(ff, x, y) for ff, x, y in zip(df["shot_freeze_frame"], df["x"], df["y"])]
-    return pd.concat([df, pd.DataFrame(feats, index=df.index)], axis=1)
+    return pd.concat([df, pd.DataFrame(feats, index=df.index, columns=FREEZE_COLS)], axis=1)
 
 
-def build_features(df):
+def _derived(df):
+    # distancia del portero a la línea de tiro relativa a la distancia (a 30 yardas, 1 yarda
+    # de desvío del portero importa mucho menos que a 6 yardas)
+    df["gk_offset_rel"] = df["gk_offset_linea"] / (df["distancia_arco"] + 1.0)
+    # yardas ganadas hacia la portería por segundo de posesión
+    df["velocidad_posesion"] = df["poss_progress_x"] / df["poss_elapsed_s"].clip(lower=1.0)
+    head = df["shot_body_part"] == "Head"
+    df["cabezazo_tras_centro"] = (head & (df["kp_cross"] == 1)).astype(int)
+    df["cabezazo_pase_alto"] = (head & (df["kp_height"] == "High Pass")).astype(int)
+    return df
+
+
+def build_features(df, verbose=True):
     df = df.copy()
     df = _geometry(df)
     df = _interactions(df)
     df = _context(df)
     df = _freeze_frame(df)
+    df = _derived(df)
     df = df.drop(columns=["shot_freeze_frame"])
-    log.info("Features: %d numéricas, %d categóricas | freeze frame en %.1f%% de tiros",
-             len(NUM_FEATURES), len(CAT_FEATURES), 100 * df["has_freeze_frame"].mean())
+    if verbose:
+        log.info("Features: %d numéricas, %d categóricas | freeze frame en %.1f%% de tiros",
+                 len(NUM_FEATURES), len(CAT_FEATURES), 100 * df["has_freeze_frame"].mean())
     return df
