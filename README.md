@@ -100,6 +100,8 @@ uvicorn api.server:app --reload             # http://localhost:8000  (docs en /d
 cd frontend ; npm install ; npm run dev     # http://localhost:5173
 ```
 
+En Windows, `.\iniciar_backend.ps1` crea el `.venv`, instala `requirements-api.txt` y levanta la API.
+
 En el campo se puede tirar y también colocar y arrastrar al portero, los defensores y los
 compañeros. Con jugadores colocados, la API calcula el freeze frame con el mismo código que el
 entrenamiento y usa el modelo completo. Sin jugadores, usa el modelo sin freeze frame.
